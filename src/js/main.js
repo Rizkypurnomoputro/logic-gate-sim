@@ -10,6 +10,7 @@
 
   const canvas = document.getElementById("circuitCanvas");
   const ctx = canvas.getContext("2d");
+  canvas.style.touchAction = "none"; // enables touch/pen drag & pan
   const timingCanvas = document.getElementById("timingCanvas");
   const tCtx = timingCanvas.getContext("2d");
 
@@ -569,7 +570,7 @@
           <div>Brightness: <strong>${Math.round(gate.telemetry.brightness * 100)}%</strong></div>
           ${
             gate.telemetry.overcurrent
-              ? "<div><strong>⚠ Overcurrent (&gt;35mA): Add series resistor!</strong></div>"
+              ? "<div><strong>⚠ Overcurrent (&gt;30mA): add a series resistor!</strong></div>"
               : ""
           }
         </div>
@@ -730,20 +731,23 @@
       .join("");
   }
 
+  const hudCache = new Map();
+  function setText(id, text) {
+    if (hudCache.get(id) === text) return;
+    hudCache.set(id, text);
+    document.getElementById(id).textContent = text;
+  }
   function updateHud() {
-    document.getElementById("hudSimTime").textContent =
-      `t = ${engine.simTimeNs} ns`;
-    document.getElementById("hudCounts").textContent =
-      `${engine.gates.length} Parts · ${engine.wires.length} Wires`;
-    document.getElementById("hudZoom").textContent =
-      `${Math.round(camera.zoom * 100)}%`;
+    setText("hudSimTime", `t = ${engine.simTimeNs} ns`);
+    setText("hudCounts", `${engine.gates.length} Parts · ${engine.wires.length} Wires`);
+    setText("hudZoom", `${Math.round(camera.zoom * 100)}%`);
 
-    const hintEl = document.getElementById("hudHint");
-    if (interaction.mode === "WIRE") {
-      hintEl.textContent = "Click target pin to finish wire (Esc to cancel)";
-    } else {
-      hintEl.textContent = "Tip: Click or drag any pin to wire · R to rotate";
-    }
+    setText(
+      "hudHint",
+      interaction.mode === "WIRE"
+        ? "Click target pin to finish wire (Esc to cancel)"
+        : "Tip: Click or drag any pin to wire · R to rotate",
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -776,15 +780,23 @@
   function duplicateSelected() {
     if (selectedGateIds.size === 0) return;
     const newIds = new Set();
+    const idMap = new Map();
     selectedGateIds.forEach((id) => {
       const orig = engine.getGateById(id);
       if (orig) {
-        const copy = engine.addGate(orig.type, orig.x + 40, orig.y + 40);
+        const copy = engine.addGate(orig.type, orig.x + 40, orig.y + 40, orig.label);
         copy.rotation = orig.rotation;
         copy.resistance = orig.resistance;
         copy.supplyVoltage = orig.supplyVoltage;
         copy.ledColor = orig.ledColor;
+        idMap.set(id, copy.id);
         newIds.add(copy.id);
+      }
+    });
+    // Re-create wires that connect two duplicated parts
+    [...engine.wires].forEach((w) => {
+      if (idMap.has(w.fromGateId) && idMap.has(w.toGateId)) {
+        engine.addWire(idMap.get(w.fromGateId), w.fromPin, idMap.get(w.toGateId), w.toPin);
       }
     });
     selectedGateIds = newIds;
@@ -845,7 +857,7 @@
   // ---------------------------------------------------------------------------
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
-  canvas.addEventListener("mousedown", (e) => {
+  canvas.addEventListener("pointerdown", (e) => {
     const rect = canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
@@ -942,7 +954,7 @@
     updateInspector();
   });
 
-  window.addEventListener("mousemove", (e) => {
+  window.addEventListener("pointermove", (e) => {
     const rect = canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
@@ -1008,7 +1020,7 @@
           : "crosshair";
   });
 
-  window.addEventListener("mouseup", (e) => {
+  window.addEventListener("pointerup", (e) => {
     const rect = canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
@@ -1281,9 +1293,38 @@
     .addEventListener("click", fitCircuitToScreen);
 
   window.addEventListener("keydown", (e) => {
-    if (document.activeElement?.tagName === "INPUT") return;
+    const tag = document.activeElement?.tagName;
+    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
 
-    if (e.key === "Escape" && interaction.mode === "WIRE") {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
+      e.preventDefault();
+      selectedWireId = null;
+      selectedGateIds = new Set(engine.gates.map((g) => g.id));
+      updateInspector();
+      return;
+    }
+    if (e.key.startsWith("Arrow") && selectedGateIds.size) {
+      e.preventDefault();
+      const step = e.shiftKey ? GRID_SIZE * 5 : GRID_SIZE;
+      const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+      const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+      selectedGateIds.forEach((id) => {
+        const g = engine.getGateById(id);
+        if (g) { g.x += dx; g.y += dy; }
+      });
+      engine.saveSnapshot();
+      return;
+    }
+    if (e.key.toLowerCase() === "f" && !e.ctrlKey && !e.metaKey) {
+      fitCircuitToScreen();
+      return;
+    }
+
+    if (e.key === "Escape" && interaction.mode !== "WIRE") {
+      selectedGateIds.clear();
+      selectedWireId = null;
+      updateInspector();
+    } else if (e.key === "Escape") {
       interaction.mode = "IDLE";
       interaction.wireStart = null;
       interaction.wireClickMode = false;
@@ -1337,9 +1378,29 @@
     requestAnimationFrame(frameLoop);
   }
 
+  // Autosave to localStorage (debounced) and restore last session on load
+  const SAVE_KEY = "logiclab-eesim-autosave";
+  let saveTimer = null;
+  engine.onChange = (snap) => {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      try { localStorage.setItem(SAVE_KEY, snap); } catch (_) {}
+    }, 400);
+  };
+
   window.addEventListener("resize", resizeCanvases);
   resizeCanvases();
-  engine.loadPreset("lamp_series");
+  let restored = false;
+  try {
+    const saved = localStorage.getItem(SAVE_KEY);
+    if (saved) {
+      engine.deserialize(saved, false);
+      engine.undoStack = [];
+      engine.saveSnapshot();
+      restored = engine.gates.length > 0;
+    }
+  } catch (_) {}
+  if (!restored) engine.loadPreset("lamp_series");
   fitCircuitToScreen();
   updateTruthTableUI();
   requestAnimationFrame(frameLoop);

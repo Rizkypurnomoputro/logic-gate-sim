@@ -35,8 +35,9 @@ class CircuitEngine {
       return;
     }
     this.undoStack.push(snap);
-    if (this.undoStack.length > 40) this.undoStack.shift();
+    if (this.undoStack.length > 80) this.undoStack.shift();
     this.redoStack = [];
+    if (this.onChange) this.onChange(snap);
   }
 
   undo() {
@@ -44,6 +45,7 @@ class CircuitEngine {
     const current = this.undoStack.pop();
     this.redoStack.push(current);
     this.deserialize(this.undoStack[this.undoStack.length - 1], false);
+    if (this.onChange) this.onChange(this.serialize());
     return true;
   }
 
@@ -89,7 +91,11 @@ class CircuitEngine {
   }
 
   addWire(fromGateId, fromPin, toGateId, toPin) {
-    if (fromGateId === toGateId) return null;
+    // Self-feedback (e.g. Q̄ → D toggle wiring) is legal only on sequential parts
+    if (fromGateId === toGateId) {
+      const g = this.getGateById(fromGateId);
+      if (!g || !COMPONENT_SPECS[g.type].isSequential) return null;
+    }
 
     // Single driver per input pin
     this.wires = this.wires.filter(
@@ -117,8 +123,36 @@ class CircuitEngine {
     this.saveSnapshot();
   }
 
+  // Lazily rebuilt index: O(1) gate lookup and per-gate outgoing wire lists.
+  _ensureIndex() {
+    if (
+      this._ixG === this.gates &&
+      this._ixW === this.wires &&
+      this._ixGn === this.gates.length &&
+      this._ixWn === this.wires.length
+    )
+      return;
+    this._gateMap = new Map(this.gates.map((g) => [g.id, g]));
+    this._outMap = new Map();
+    for (const w of this.wires) {
+      const list = this._outMap.get(w.fromGateId);
+      if (list) list.push(w);
+      else this._outMap.set(w.fromGateId, [w]);
+    }
+    this._ixG = this.gates;
+    this._ixW = this.wires;
+    this._ixGn = this.gates.length;
+    this._ixWn = this.wires.length;
+  }
+
+  outWiresOf(id) {
+    this._ensureIndex();
+    return this._outMap.get(id) || [];
+  }
+
   getGateById(id) {
-    return this.gates.find((g) => g.id === id) || null;
+    this._ensureIndex();
+    return this._gateMap.get(id) || null;
   }
 
   getWireById(id) {
@@ -142,233 +176,150 @@ class CircuitEngine {
   }
 
   /**
-   * Computes downstream load resistance & ground return path for passive/load branches.
-   */
-  traceBranchLoad(gateId, visited = new Set()) {
-    if (visited.has(gateId)) return { hasGnd: false, totalOhms: 0, vf: 0 };
-    visited.add(gateId);
-
-    const gate = this.getGateById(gateId);
-    if (!gate) return { hasGnd: false, totalOhms: 0, vf: 0 };
-
-    if (gate.type === "GND") {
-      return { hasGnd: true, totalOhms: 0, vf: 0 };
-    }
-
-    // Digital gates/probes/voltmeters provide implicit internal logic return path
-    if (
-      gate.type === "PROBE" ||
-      gate.type === "VOLTMETER" ||
-      gate.type === "HEX_DISPLAY" ||
-      (!COMPONENT_SPECS[gate.type].isPassive &&
-        !COMPONENT_SPECS[gate.type].isLoad &&
-        !COMPONENT_SPECS[gate.type].isSource)
-    ) {
-      return { hasGnd: true, totalOhms: 10000, vf: 0 };
-    }
-
-    // Open switch/button breaks downstream series path
-    if (
-      (gate.type === "SWITCH" || gate.type === "PUSH_BUTTON") &&
-      gate.switchState === LOGIC.LOW
-    ) {
-      return { hasGnd: false, totalOhms: Infinity, vf: 0 };
-    }
-
-    let selfOhms = 0;
-    let selfVf = 0;
-    if (gate.type === "RESISTOR") selfOhms = gate.resistance;
-    if (gate.type === "LAMP") selfOhms = 25; // Nominal 25 ohm filament
-    if (gate.type === "LED") {
-      selfOhms = 10; // Dynamic series resistance
-      selfVf = (LED_COLORS[gate.ledColor] || LED_COLORS.RED).vf;
-    }
-    if (gate.type === "BUZZER") selfOhms = 150;
-
-    // Follow output wires
-    const outWires = this.wires.filter((w) => w.fromGateId === gateId);
-    if (outWires.length === 0) {
-      // Allow standalone Lamp/LED/Buzzer driven directly by logic gate without explicit GND wire
-      if (
-        gate.type === "LAMP" ||
-        gate.type === "LED" ||
-        gate.type === "BUZZER"
-      ) {
-        return { hasGnd: true, totalOhms: selfOhms, vf: selfVf };
-      }
-      return { hasGnd: false, totalOhms: selfOhms, vf: selfVf };
-    }
-
-    for (const w of outWires) {
-      const sub = this.traceBranchLoad(w.toGateId, new Set(visited));
-      if (sub.hasGnd) {
-        return {
-          hasGnd: true,
-          totalOhms: selfOhms + sub.totalOhms,
-          vf: selfVf + sub.vf,
-        };
-      }
-    }
-
-    return { hasGnd: false, totalOhms: selfOhms, vf: selfVf };
-  }
-
-  /**
-   * Solves analog voltages, branch currents, and component brightness/power.
+   * Modified Nodal Analysis (nodal form). Every wire merges pins into one net;
+   * every component stamps conductances / Norton sources (KCL: G·V = I).
+   * LEDs use a piecewise-linear diode (Vf + rs) iterated to convergence.
+   * Independent sub-circuits are solved as separate small matrices.
    */
   solveElectricalBranches() {
-    for (const gate of this.gates) {
-      const inp = gate.inputs[0];
-      const vin = inp && inp.value !== LOGIC.Z ? inp.voltage : 0;
+    const uf = () => {
+      const P = new Map();
+      const find = (k) => {
+        if (!P.has(k)) P.set(k, k);
+        let r = k;
+        while (P.get(r) !== r) r = P.get(r);
+        while (P.get(k) !== r) { const n = P.get(k); P.set(k, r); k = n; }
+        return r;
+      };
+      return { find, uni: (a, b) => P.set(find(a), find(b)) };
+    };
+    const key = (g, o, i) => g.id + (o ? "o" : "i") + i;
+    const nets = uf();
+    const wired = new Set();
+    for (const w of this.wires) {
+      const a = w.fromGateId + "o" + w.fromPin, b = w.toGateId + "i" + w.toPin;
+      nets.uni(a, b); wired.add(a); wired.add(b);
+    }
+    const GND = "GND";
+    nets.find(GND);
+    const base = [], leds = [];
+    const el = (a, b, g, j = 0) => base.push({ a, b, g, j });
+    const DIG = ["BUFFER","NOT","AND","NAND","OR","NOR","XOR","XNOR","D_FF","SR_LATCH","MUX_2TO1"];
+    const src = (pin, vs, r = 1) => el(pin, GND, 1 / r, vs / r);
 
-      if (gate.type === "RESISTOR") {
-        if (!inp || inp.value === LOGIC.Z || vin <= 0.01) {
-          gate.telemetry = {
-            voltageDrop: 0,
-            currentMa: 0,
-            powerMw: 0,
-            brightness: 0,
-            overcurrent: false,
-            outVoltage: 0,
-          };
+    for (const g of this.gates) {
+      const i0 = key(g, 0, 0), o0 = key(g, 1, 0);
+      switch (g.type) {
+        case "GND": nets.uni(i0, GND); break;
+        case "VCC": src(o0, g.supplyVoltage, 0.001); break;
+        case "CLOCK": src(o0, g.switchState ? 5 : 0); break;
+        case "RESISTOR": el(i0, o0, 1 / Math.max(0.001, g.resistance)); break;
+        case "LAMP": case "BUZZER":
+          if (!wired.has(o0)) nets.uni(o0, GND);
+          el(i0, o0, 1 / (g.type === "LAMP" ? 25 : 150)); break;
+        case "LED":
+          if (!wired.has(o0)) nets.uni(o0, GND);
+          leds.push(g); break;
+        case "SWITCH": case "PUSH_BUTTON":
+          if (!wired.has(i0)) src(o0, g.switchState ? 5 : 0);   // used as a bare logic source
+          else if (g.switchState) el(i0, o0, 100);               // closed contact ≈ 10 mΩ
+          break;                                                  // open contact = no connection
+        case "VOLTMETER": case "PROBE": el(i0, GND, 1e-7); break; // 10 MΩ input impedance
+        default:
+          if (DIG.includes(g.type))
+            g.outputs.forEach((o, k) => { if (o.value !== LOGIC.Z) src(key(g, 1, k), o.value ? 5 : 0); });
+      }
+    }
+
+    const gr = nets.find(GND);
+    const solveAll = (els) => {
+      const V = new Map([[gr, 0]]);
+      const cp = uf(), E = els.map((e) => ({ ...e, ra: nets.find(e.a), rb: nets.find(e.b) }));
+      for (const e of E) if (e.ra !== gr && e.rb !== gr) cp.uni(e.ra, e.rb);
+      const groups = new Map();
+      for (const e of E) {
+        if (e.ra === gr && e.rb === gr) continue;
+        const k = cp.find(e.ra !== gr ? e.ra : e.rb);
+        (groups.get(k) || groups.set(k, []).get(k)).push(e);
+      }
+      for (const list of groups.values()) {
+        const idx = new Map();
+        for (const e of list) for (const r of [e.ra, e.rb]) if (r !== gr && !idx.has(r)) idx.set(r, idx.size);
+        if (list.length === 1 && idx.size === 1) { // lone source: V = Vs, no matrix needed
+          const e = list[0];
+          V.set(e.ra !== gr ? e.ra : e.rb, e.j / (e.g + 1e-12));
           continue;
         }
-
-        const outWires = this.wires.filter((w) => w.fromGateId === gate.id);
-        let downstreamOhms = 0;
-        let downstreamVf = 0;
-        let hasGnd = false;
-
-        for (const w of outWires) {
-          const branch = this.traceBranchLoad(w.toGateId);
-          if (branch.hasGnd) {
-            hasGnd = true;
-            downstreamOhms = branch.totalOhms;
-            downstreamVf = branch.vf;
-            break;
+        const n = idx.size, A = Array.from({ length: n }, () => new Float64Array(n)), B = new Float64Array(n);
+        for (let d = 0; d < n; d++) A[d][d] = 1e-12; // gmin keeps floating nodes solvable
+        for (const e of list) {
+          const i = idx.get(e.ra), k = idx.get(e.rb);
+          if (i !== undefined) { A[i][i] += e.g; B[i] += e.j; }
+          if (k !== undefined) { A[k][k] += e.g; B[k] -= e.j; }
+          if (i !== undefined && k !== undefined) { A[i][k] -= e.g; A[k][i] -= e.g; }
+        }
+        for (let c = 0; c < n; c++) {
+          let p = c;
+          for (let r = c + 1; r < n; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
+          [A[c], A[p]] = [A[p], A[c]]; [B[c], B[p]] = [B[p], B[c]];
+          const d = A[c][c] || 1e-18;
+          for (let r = c + 1; r < n; r++) {
+            const f = A[r][c] / d;
+            if (f) { for (let k = c; k < n; k++) A[r][k] -= f * A[c][k]; B[r] -= f * B[c]; }
           }
         }
-
-        if (!hasGnd || downstreamOhms === Infinity) {
-          // Open circuit: no current flows, output voltage equals input voltage
-          gate.telemetry = {
-            voltageDrop: 0,
-            currentMa: 0,
-            powerMw: 0,
-            brightness: 0,
-            overcurrent: false,
-            outVoltage: vin,
-          };
-        } else {
-          const totalR = Math.max(1, gate.resistance + downstreamOhms);
-          const effectiveV = Math.max(0, vin - downstreamVf);
-          const currentAmps = effectiveV / totalR;
-          const vDrop = currentAmps * gate.resistance;
-          const vOut = Math.max(0, vin - vDrop);
-          gate.telemetry = {
-            voltageDrop: vDrop,
-            currentMa: currentAmps * 1000,
-            powerMw: vDrop * currentAmps * 1000,
-            brightness: 0,
-            overcurrent: false,
-            outVoltage: vOut,
-          };
+        const x = new Float64Array(n);
+        for (let r = n - 1; r >= 0; r--) {
+          let sum = B[r];
+          for (let k = r + 1; k < n; k++) sum -= A[r][k] * x[k];
+          x[r] = sum / (A[r][r] || 1e-18);
         }
-      } else if (
-        gate.type === "LAMP" ||
-        gate.type === "LED" ||
-        gate.type === "BUZZER"
-      ) {
-        if (!inp || inp.value !== LOGIC.HIGH || vin <= 0.1) {
-          gate.telemetry = {
-            voltageDrop: 0,
-            currentMa: 0,
-            powerMw: 0,
-            brightness: 0,
-            overcurrent: false,
-            hasReturnPath: false,
-          };
-          continue;
-        }
+        for (const [r, i] of idx) V.set(r, x[i]);
+      }
+      return V;
+    };
 
-        const branch = this.traceBranchLoad(gate.id);
-        if (!branch.hasGnd) {
-          gate.telemetry = {
-            voltageDrop: 0,
-            currentMa: 0,
-            powerMw: 0,
-            brightness: 0,
-            overcurrent: false,
-            hasReturnPath: false,
-          };
-          continue;
-        }
+    const RS = 10; // LED dynamic series resistance (Ω)
+    let V;
+    for (let it = 0; it < 30; it++) {
+      const els = base.slice();
+      for (const l of leds) {
+        const vf = (LED_COLORS[l.ledColor] || LED_COLORS.RED).vf;
+        if (l._on) els.push({ a: key(l, 0, 0), b: key(l, 1, 0), g: 1 / RS, j: vf / RS });
+      }
+      V = solveAll(els);
+      let changed = false;
+      for (const l of leds) {
+        const vf = (LED_COLORS[l.ledColor] || LED_COLORS.RED).vf;
+        const vd = (V.get(nets.find(key(l, 0, 0))) ?? 0) - (V.get(nets.find(key(l, 1, 0))) ?? 0);
+        if (l._on && (vd - vf) / RS < -1e-9) { l._on = false; changed = true; }
+        else if (!l._on && vd > vf) { l._on = true; changed = true; }
+      }
+      if (!changed) break;
+    }
 
-        if (gate.type === "LAMP") {
-          // Nominal 5V, 25 ohm filament (200 mA = 100% brightness)
-          const rLamp = 25;
-          const currentAmps = vin / rLamp;
-          const currentMa = currentAmps * 1000;
-          const powerMw = vin * currentMa;
-          const brightness = Math.min(1, Math.max(0, vin / 5.0));
-          gate.telemetry = {
-            voltageDrop: vin,
-            currentMa,
-            powerMw,
-            brightness,
-            overcurrent: vin > 9.5,
-            hasReturnPath: true,
-          };
-        } else if (gate.type === "LED") {
-          const spec = LED_COLORS[gate.ledColor] || LED_COLORS.RED;
-          if (vin < spec.vf * 0.85) {
-            gate.telemetry = {
-              voltageDrop: vin,
-              currentMa: 0,
-              powerMw: 0,
-              brightness: 0,
-              overcurrent: false,
-              hasReturnPath: true,
-            };
-          } else {
-            // Check upstream resistor if any
-            const inWire = this.wires.find((w) => w.toGateId === gate.id);
-            const upstream = inWire
-              ? this.getGateById(inWire.fromGateId)
-              : null;
-            const seriesR =
-              upstream && upstream.type === "RESISTOR"
-                ? upstream.resistance
-                : 15;
-            const sourceV =
-              upstream && upstream.type === "RESISTOR" && upstream.inputs[0]
-                ? upstream.inputs[0].voltage
-                : vin;
-
-            const currentAmps = Math.max(0, sourceV - spec.vf) / seriesR;
-            const currentMa = currentAmps * 1000;
-            // Nominal 15mA-20mA gives 100% brightness
-            const brightness = Math.min(1, Math.max(0.08, currentMa / 18));
-            gate.telemetry = {
-              voltageDrop: spec.vf,
-              currentMa,
-              powerMw: spec.vf * currentMa,
-              brightness,
-              overcurrent: currentMa > 35,
-              hasReturnPath: true,
-            };
-          }
-        } else if (gate.type === "BUZZER") {
-          const currentMa = (vin / 150) * 1000;
-          gate.telemetry = {
-            voltageDrop: vin,
-            currentMa,
-            powerMw: vin * currentMa,
-            brightness: vin >= 2.5 ? 1 : 0,
-            overcurrent: false,
-            hasReturnPath: true,
-          };
-        }
+    const pinV = (g, o, i) => V.get(nets.find(key(g, o, i))) ?? 0;
+    this.pinV = pinV;
+    const T = (o) => Object.assign({ voltageDrop: 0, currentMa: 0, powerMw: 0, brightness: 0, overcurrent: false, hasReturnPath: true, outVoltage: 0 }, o);
+    for (const g of this.gates) {
+      g.inputs.forEach((p, i) => { p.voltage = pinV(g, false, i); });
+      if (!g.outputs.length || !g.inputs.length) continue;
+      const vin = pinV(g, false, 0), vout = pinV(g, true, 0), vd = vin - vout;
+      if (g.type === "RESISTOR") {
+        const I = vd / Math.max(0.001, g.resistance);
+        g.telemetry = T({ voltageDrop: vd, currentMa: I * 1000, powerMw: vd * I * 1000, overcurrent: vd * I > 0.25, outVoltage: vout });
+      } else if (g.type === "LAMP") {
+        const I = vd / 25;
+        g.telemetry = T({ voltageDrop: vd, currentMa: I * 1000, powerMw: vd * I * 1000, brightness: Math.min(1, Math.abs(vd) / 5), overcurrent: Math.abs(vd) > 7.5 });
+      } else if (g.type === "BUZZER") {
+        const I = vd / 150;
+        g.telemetry = T({ voltageDrop: vd, currentMa: I * 1000, powerMw: vd * I * 1000, brightness: Math.abs(vd) >= 2.5 ? 1 : 0 });
+      } else if (g.type === "LED") {
+        const vf = (LED_COLORS[g.ledColor] || LED_COLORS.RED).vf;
+        const I = g._on ? Math.max(0, (vd - vf) / RS) : 0, mA = I * 1000;
+        g.telemetry = T({ voltageDrop: vd, currentMa: mA, powerMw: vd * mA, brightness: g._on ? Math.min(1, Math.max(0.08, mA / 18)) : 0, overcurrent: mA > 30 });
+      } else if (g.type === "SWITCH" || g.type === "PUSH_BUTTON") {
+        g.telemetry = T({ voltageDrop: vd, outVoltage: vout });
       }
     }
   }
@@ -404,6 +355,9 @@ class CircuitEngine {
     for (const gate of this.gates) {
       gate.commit();
     }
+
+    for (const gate of this.gates)
+      gate.outputs.forEach((o, k) => { o.voltage = this.pinV(gate, true, k); });
 
     // Update wire current telemetry from connected loads/resistors
     for (const wire of this.wires) {
