@@ -1,0 +1,465 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>
+      LogicLab EE-SIM v1.0 — Electrical Schematic & Digital Logic Lab
+    </title>
+    <link rel="stylesheet" href="src/css/style.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <!-- Top Engineering Toolbar -->
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <div>
+            <h1>LogicLab <span class="badge">EE-SIM v1.0</span></h1>
+            <p class="subtitle">
+              Electrical Schematics, Ohm's Law Telemetry &amp; Digital Logic
+            </p>
+          </div>
+        </div>
+
+        <div class="toolbar-group">
+          <label
+            class="control-pill"
+            title="Load ready-to-run EE schematic or digital lab"
+          >
+            <span>Lab Preset</span>
+            <select id="presetSelect" aria-label="Circuit Presets">
+              <option value="">-- Choose Lab Circuit --</option>
+              <optgroup label="Electrical &amp; Schematic Labs">
+                <option value="lamp_series">
+                  Lamp + Resistor Brightness Control
+                </option>
+                <option value="led_resistor">
+                  LED Current-Limiting &amp; Overcurrent
+                </option>
+                <option value="voltage_divider">
+                  Resistive Voltage Divider + Voltmeter
+                </option>
+                <option value="lamp_parallel">
+                  Parallel vs. Series Lamp Branches
+                </option>
+              </optgroup>
+              <optgroup label="Digital &amp; Sequential Logic">
+                <option value="half_adder">
+                  Half Adder (XOR + AND + Lamps)
+                </option>
+                <option value="full_adder">
+                  Full Adder (3-Input Cascaded)
+                </option>
+                <option value="sr_latch">SR Latch (Cross-Coupled NOR)</option>
+                <option value="ripple_counter">
+                  4-Bit Ripple Counter + Hex Display
+                </option>
+              </optgroup>
+            </select>
+          </label>
+
+          <div class="divider"></div>
+
+          <button
+            id="btnRunPause"
+            class="btn btn-primary"
+            title="Pause or Resume Simulation (Space)"
+          >
+            <span id="runStateIcon">❚❚</span>
+            <span id="runStateText">Running</span>
+          </button>
+          <button
+            id="btnStep"
+            class="btn"
+            title="Advance 1 Propagation Tick (+t_pd)"
+          >
+            Step +t<sub>pd</sub>
+          </button>
+
+          <label class="control-pill" title="Gate Propagation Delay">
+            <span>t<sub>pd</sub></span>
+            <select id="delaySelect" aria-label="Propagation Delay">
+              <option value="5">5 ns</option>
+              <option value="10" selected>10 ns</option>
+              <option value="25">25 ns</option>
+              <option value="50">50 ns</option>
+            </select>
+          </label>
+
+          <label class="control-pill" title="Global Clock Frequency">
+            <span>CLK</span>
+            <select id="clockFreqSelect" aria-label="Clock Frequency">
+              <option value="0.5">0.5 Hz</option>
+              <option value="1" selected>1.0 Hz</option>
+              <option value="2">2.0 Hz</option>
+              <option value="5">5.0 Hz</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="toolbar-group">
+          <button
+            id="btnRotate"
+            class="btn btn-icon"
+            title="Rotate Selected Component 90° (R)"
+          >
+            ↻
+          </button>
+          <button id="btnUndo" class="btn btn-icon" title="Undo (Ctrl+Z)">
+            ↶
+          </button>
+          <button id="btnRedo" class="btn btn-icon" title="Redo (Ctrl+Y)">
+            ↷
+          </button>
+          <button id="btnExport" class="btn" title="Export Schematic JSON">
+            Export
+          </button>
+          <button id="btnImport" class="btn" title="Import Schematic JSON">
+            Import
+          </button>
+          <input type="file" id="fileImportInput" accept=".json" hidden />
+          <button id="btnClear" class="btn btn-danger" title="Clear Workspace">
+            Clear
+          </button>
+        </div>
+      </header>
+
+      <!-- Main 3-Column Workstation -->
+      <main class="workspace">
+        <!-- Left Component Palette -->
+        <aside class="sidebar-left">
+          <div class="search-bar-box">
+            <input
+              type="search"
+              id="compSearchInput"
+              class="search-input"
+              placeholder="Filter parts (lamp, resistor, led...)"
+              aria-label="Filter components"
+            />
+          </div>
+
+          <div class="panel-section" data-category>
+            <h2 class="panel-title">Power &amp; Passive Schematics</h2>
+            <div class="component-grid">
+              <button
+                class="comp-btn"
+                data-type="VCC"
+                data-keywords="vcc power battery 5v supply"
+                draggable="true"
+              >
+                <span class="comp-tag tag-pwr">+V</span>
+                <span>DC Supply</span>
+              </button>
+              <button
+                class="comp-btn"
+                data-type="GND"
+                data-keywords="gnd ground earth 0v"
+                draggable="true"
+              >
+                <span class="comp-tag tag-pwr">GND</span>
+                <span>Ground</span>
+              </button>
+              <button
+                class="comp-btn"
+                data-type="RESISTOR"
+                data-keywords="resistor ohm resistance load"
+                draggable="true"
+              >
+                <span class="comp-tag tag-pwr">R Ω</span>
+                <span>Resistor</span>
+              </button>
+              <button
+                class="comp-btn"
+                data-type="LAMP"
+                data-keywords="lamp bulb light indicator"
+                draggable="true"
+              >
+                <span class="comp-tag tag-pwr">⊗</span>
+                <span>Lamp</span>
+              </button>
+              <button
+                class="comp-btn"
+                data-type="LED"
+                data-keywords="led diode light emitter"
+                draggable="true"
+              >
+                <span class="comp-tag tag-pwr">LED</span>
+                <span>LED Diode</span>
+              </button>
+              <button
+                class="comp-btn"
+                data-type="BUZZER"
+                data-keywords="buzzer piezo alarm sound"
+                draggable="true"
+              >
+                <span class="comp-tag tag-pwr">BZ</span>
+                <span>Buzzer</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="panel-section" data-category>
+            <h2 class="panel-title">Switches, Clocks &amp; Meters</h2>
+            <div class="component-grid">
+              <button
+                class="comp-btn"
+                data-type="SWITCH"
+                data-keywords="switch toggle spst input"
+                draggable="true"
+              >
+                <span class="comp-tag">SW</span>
+                <span>Toggle Switch</span>
+              </button>
+              <button
+                class="comp-btn"
+                data-type="PUSH_BUTTON"
+                data-keywords="push button momentary tactile"
+                draggable="true"
+              >
+                <span class="comp-tag">BTN</span>
+                <span>Push Button</span>
+              </button>
+              <button
+                class="comp-btn"
+                data-type="CLOCK"
+                data-keywords="clock pulse square wave oscillator"
+                draggable="true"
+              >
+                <span class="comp-tag">CLK</span>
+                <span>Clock Pulse</span>
+              </button>
+              <button
+                class="comp-btn"
+                data-type="VOLTMETER"
+                data-keywords="voltmeter multimeter voltage probe"
+                draggable="true"
+              >
+                <span class="comp-tag">V</span>
+                <span>Voltmeter</span>
+              </button>
+              <button
+                class="comp-btn"
+                data-type="PROBE"
+                data-keywords="probe logic monitor"
+                draggable="true"
+              >
+                <span class="comp-tag">OUT</span>
+                <span>Logic Probe</span>
+              </button>
+              <button
+                class="comp-btn"
+                data-type="HEX_DISPLAY"
+                data-keywords="hex 7 segment display digit"
+                draggable="true"
+              >
+                <span class="comp-tag">HEX</span>
+                <span>7-Seg Display</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="panel-section" data-category>
+            <h2 class="panel-title">Combinational Gates</h2>
+            <div class="component-grid">
+              <button
+                class="comp-btn"
+                data-type="AND"
+                data-keywords="and gate logic"
+                draggable="true"
+              >
+                <span class="comp-tag">&amp;</span>
+                <span>AND Gate</span>
+              </button>
+              <button
+                class="comp-btn"
+                data-type="OR"
+                data-keywords="or gate logic"
+                draggable="true"
+              >
+                <span class="comp-tag">≥1</span>
+                <span>OR Gate</span>
+              </button>
+              <button
+                class="comp-btn"
+                data-type="NOT"
+                data-keywords="not inverter gate"
+                draggable="true"
+              >
+                <span class="comp-tag">1̄</span>
+                <span>NOT Inverter</span>
+              </button>
+              <button
+                class="comp-btn"
+                data-type="NAND"
+                data-keywords="nand gate universal"
+                draggable="true"
+              >
+                <span class="comp-tag">⊼</span>
+                <span>NAND Gate</span>
+              </button>
+              <button
+                class="comp-btn"
+                data-type="NOR"
+                data-keywords="nor gate universal"
+                draggable="true"
+              >
+                <span class="comp-tag">⊽</span>
+                <span>NOR Gate</span>
+              </button>
+              <button
+                class="comp-btn"
+                data-type="XOR"
+                data-keywords="xor exclusive or adder"
+                draggable="true"
+              >
+                <span class="comp-tag">⊕</span>
+                <span>XOR Gate</span>
+              </button>
+              <button
+                class="comp-btn"
+                data-type="XNOR"
+                data-keywords="xnor equivalence"
+                draggable="true"
+              >
+                <span class="comp-tag">⊙</span>
+                <span>XNOR Gate</span>
+              </button>
+              <button
+                class="comp-btn"
+                data-type="BUFFER"
+                data-keywords="buffer driver repeater"
+                draggable="true"
+              >
+                <span class="comp-tag">1</span>
+                <span>Buffer</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="panel-section" data-category>
+            <h2 class="panel-title">Sequential &amp; MSI</h2>
+            <div class="component-grid">
+              <button
+                class="comp-btn"
+                data-type="D_FF"
+                data-keywords="d flip flop register memory"
+                draggable="true"
+              >
+                <span class="comp-tag">DFF</span>
+                <span>D Flip-Flop</span>
+              </button>
+              <button
+                class="comp-btn"
+                data-type="SR_LATCH"
+                data-keywords="sr latch bistable"
+                draggable="true"
+              >
+                <span class="comp-tag">SR</span>
+                <span>SR Latch</span>
+              </button>
+              <button
+                class="comp-btn"
+                data-type="MUX_2TO1"
+                data-keywords="mux multiplexer selector"
+                draggable="true"
+              >
+                <span class="comp-tag">MUX</span>
+                <span>2:1 Mux</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="panel-section shortcuts-box">
+            <h2 class="panel-title">Quick Guide</h2>
+            <ul class="shortcut-list">
+              <li><span>Place part</span><kbd>Click / Drag</kbd></li>
+              <li><span>Connect wire</span><kbd>Click or Drag Pin</kbd></li>
+              <li><span>Toggle / Hold</span><kbd>Click Switch / Btn</kbd></li>
+              <li><span>Rotate 90°</span><kbd>R</kbd></li>
+              <li><span>Pan / Zoom</span><kbd>Right-Drag / Wheel</kbd></li>
+              <li><span>Delete selected</span><kbd>Del</kbd></li>
+            </ul>
+          </div>
+        </aside>
+
+        <!-- Center Schematic Canvas & Timing Analyzer -->
+        <section class="center-stage">
+          <div class="canvas-wrapper" id="canvasWrapper">
+            <canvas id="circuitCanvas"></canvas>
+
+            <!-- Floating Telemetry HUD -->
+            <div class="hud-top-left">
+              <span class="hud-chip" id="hudSimTime">t = 0 ns</span>
+              <span class="hud-chip" id="hudCounts">0 Parts · 0 Wires</span>
+              <span class="hud-chip hud-hint" id="hudHint"
+                >Tip: Click or drag any pin to wire</span
+              >
+            </div>
+
+            <div class="hud-bottom-right">
+              <button id="btnZoomOut" class="hud-btn" title="Zoom Out">
+                −
+              </button>
+              <span id="hudZoom" class="hud-chip">100%</span>
+              <button id="btnZoomIn" class="hud-btn" title="Zoom In">+</button>
+              <button
+                id="btnFitView"
+                class="hud-btn"
+                title="Fit Circuit to Screen"
+              >
+                Fit
+              </button>
+            </div>
+          </div>
+
+          <!-- Bottom Multi-Channel Logic Analyzer -->
+          <div class="analyzer-drawer">
+            <div class="analyzer-header">
+              <div class="analyzer-title">
+                <span class="pulse-indicator"></span>
+                <span>Real-Time Signal &amp; Voltage Trace</span>
+              </div>
+              <button id="btnClearWaveforms" class="btn btn-xs">
+                Reset Trace
+              </button>
+            </div>
+            <canvas id="timingCanvas"></canvas>
+          </div>
+        </section>
+
+        <!-- Right Inspector & Truth Table Panel -->
+        <aside class="sidebar-right">
+          <div class="panel-section">
+            <h2 class="panel-title">Component &amp; Wire Inspector</h2>
+            <div id="inspectorContent" class="inspector-empty">
+              Click any component or wire on the canvas to adjust resistance
+              ($\Omega$), supply voltage ($V$), LED color, or inspect live
+              current ($mA$).
+            </div>
+          </div>
+
+          <div class="panel-section truth-section">
+            <div class="section-header-row">
+              <h2 class="panel-title">Boolean SOP &amp; Truth Table</h2>
+              <span id="truthBadge" class="badge-subtle">Auto</span>
+            </div>
+            <div id="booleanEquations" class="boolean-box">
+              Add Switches &amp; Probes/Lamps to synthesize Boolean equations.
+            </div>
+            <div class="table-scroll">
+              <table id="truthTable" class="truth-table">
+                <thead></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </aside>
+      </main>
+    </div>
+
+    <script src="src/js/gate.js"></script>
+    <script src="src/js/circuitEngine.js"></script>
+    <script src="src/js/main.js"></script>
+  </body>
+</html>
